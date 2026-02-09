@@ -12,9 +12,9 @@
 模型输入构建方式：
 以“当前年份的 A 组特征 + 10 年前的 A/B 组特征 + 它们的差分”为核心自变量，
 可选加入 KNN 邻居均值特征与空间邻接特征（双路注意力）。
-训练目标为 B 组特征的“当前 sacle 值”（直接预测），
-是否有标签由未缩放列（bungalow 等）判定；
-最终预测结果直接用于补全 2020 年缺失的 B 组特征。
+训练目标为 B 组特征的“残差”（sacle 列当前值 - sacle 列 10 年前值），
+是否有标签由未缩放列（bungalow 等）判定；最终预测结果再加回基期值，
+用于补全 2020 年缺失的 B 组特征。
 """
 
 import numpy as np
@@ -274,7 +274,7 @@ for y in all_years:
 
 # ===================== 3) 核心处理函数：双路邻居特征 =====================
 # 说明：按年份对构建样本。输入特征由 “自身 + KNN + 邻接(可选)” 组成，
-# 训练目标为 B 组 sacle 列当前值，是否有标签由未缩放列判定。
+# 训练目标为 B 组 sacle 列残差（当前-过去），是否有标签由未缩放列判定。
 def process_period(wide_df, names_subset, year_prev, year_curr, is_training_data=True):
     sub_df = wide_df[wide_df["名称"].isin(names_subset)].copy()
     if sub_df.empty:
@@ -300,7 +300,7 @@ def process_period(wide_df, names_subset, year_prev, year_curr, is_training_data
     _, indices = nbrs.kneighbors(X_search_scaled)
 
     # ===== 逐样本构建特征 =====
-    X_samples, Y_targets, Meta_info = [], [], []
+    X_samples, Y_residuals, Base_values, Meta_info = [], [], [], []
     col_idx_map = {c: i for i, c in enumerate(sub_df.columns)}
     data_matrix = sub_df.values
 
@@ -417,47 +417,51 @@ def process_period(wide_df, names_subset, year_prev, year_curr, is_training_data
         # 组合: [Self, KNN_Mean, Adj_Prev, Adj_Curr]
         full_row = self_feats + knn_feats + adj_prev_feats + adj_curr_feats
 
-        # --- Target（B 组当前值） ---
-        targets, has_labels = [], True
+        # --- Target（B 组残差） ---
+        base_vals = [prev_vals_dict.get(t, np.nan) for t in target_base]
+        residuals, has_labels = [], True
 
         if is_training_data:
             for idx_t, t in enumerate(target_base):
                 t_raw = target_base_no_sacle[idx_t]
                 col_name_raw = f"{t_raw}_{year_curr}"
-                # 注意：val_raw 仅用于判断“是否有标签”
+                # 注意：val_raw 仅用于判断“是否有标签”，不参与残差计算
                 val_raw = sub_df.at[i, col_name_raw] if col_name_raw in sub_df.columns else np.nan
                 col_name = f"{t}_{year_curr}"
                 # 实际回归目标使用 sacle 列（缩放后的比例指标）
                 val_curr = sub_df.at[i, col_name] if col_name in sub_df.columns else np.nan
+                val_prev = base_vals[idx_t]
 
-                # 只有原始值存在且当前值可用时才作为训练标签
-                if pd.notna(val_raw) and pd.notna(val_curr):
-                    targets.append(val_curr)
+                # 只有原始值存在且基期不缺失时才作为训练标签
+                if pd.notna(val_raw) and pd.notna(val_prev):
+                    residuals.append(val_curr - val_prev)
                 else:
-                    targets.append(np.nan)
+                    residuals.append(np.nan)
                     has_labels = False
 
         X_samples.append(full_row)
-        Y_targets.append(targets if is_training_data else [np.nan] * 4)
+        Y_residuals.append(residuals if is_training_data else [np.nan] * 4)
+        Base_values.append(base_vals)
         Meta_info.append({"名称": name, "Period": f"{year_prev}->{year_curr}", "HasLabel": has_labels})
 
-    return X_samples, Y_targets, Meta_info
+    return X_samples, Y_residuals, Base_values, Meta_info
 
 # ===================== 4) 构建数据集 =====================
 # 说明：分别处理 2000->2010 与 2010->2020，合并形成训练集和预测集
 print("Processing Period 1...")
-X1, Y1, Meta1 = process_period(wide, names_00_10, 2000, 2010, True)
+X1, Y1, Base1, Meta1 = process_period(wide, names_00_10, 2000, 2010, True)
 print("Processing Period 2...")
-X2, Y2, Meta2 = process_period(wide, names_10_20, 2010, 2020, True)
+X2, Y2, Base2, Meta2 = process_period(wide, names_10_20, 2010, 2020, True)
 
-X_train_list, Y_train_list, Meta_train_list = [], [], []
-X_pred_list, Meta_pred_list = [], []
+X_train_list, Y_train_list, Base_train_list, Meta_train_list = [], [], [], []
+X_pred_list, Base_pred_list, Meta_pred_list = [], [], []
 
 # 第一阶段（2000->2010）全部有标签，作为训练
 for i, meta in enumerate(Meta1):
     if meta["HasLabel"] and not np.isnan(Y1[i]).any():
         X_train_list.append(X1[i])
         Y_train_list.append(Y1[i])
+        Base_train_list.append(Base1[i])
         Meta_train_list.append(meta)
 
 # 第二阶段（2010->2020）部分缺失作为预测
@@ -465,14 +469,17 @@ for i, meta in enumerate(Meta2):
     if meta["HasLabel"] and not np.isnan(Y2[i]).any():
         X_train_list.append(X2[i])
         Y_train_list.append(Y2[i])
+        Base_train_list.append(Base2[i])
         Meta_train_list.append(meta)
     else:
         X_pred_list.append(X2[i])
+        Base_pred_list.append(Base2[i])
         Meta_pred_list.append(meta)
 
 X_train_raw = np.array(X_train_list, dtype=np.float32)
-Y_train_raw = np.array(Y_train_list, dtype=np.float32)
+Y_train_res_raw = np.array(Y_train_list, dtype=np.float32)
 X_pred_raw = np.array(X_pred_list, dtype=np.float32)
+Pred_Base_Y = np.array(Base_pred_list, dtype=np.float32)
 
 print(f"Train size: {X_train_raw.shape}, Pred size: {X_pred_raw.shape}")
 
@@ -527,7 +534,7 @@ class DualAttentionNet(nn.Module):
         else:
             self.context_dim = 0
 
-        # 主干回归网络：输出四个 B 组当前值
+        # 主干回归网络：输出四个 B 组残差
         self.main_net = nn.Sequential(
             nn.Linear(static_dim + self.context_dim, 128),
             nn.ReLU(),
@@ -627,27 +634,28 @@ def predict_ensemble(models, X):
     return np.mean(preds, axis=0)
 
 # ===================== 7) CV 评估 =====================
-# 说明：对训练集做 5 折交叉验证，评估目标值预测效果，并输出指标
+# 说明：对训练集做 5 折交叉验证，评估残差预测效果，并输出指标
 print("\nRunning CV...")
 kfold = KFold(n_splits=5, shuffle=True, random_state=42)
-Y_cv_pred = np.zeros_like(Y_train_raw)
+Y_cv_pred_res = np.zeros_like(Y_train_res_raw)
+Base_Y_train_arr = np.array(Base_train_list)
 metrics_rows = []
 
 if len(X_train_scaled) >= 5:
     for fold, (train_idx, val_idx) in enumerate(kfold.split(X_train_scaled)):
         X_tr, X_val = X_train_scaled[train_idx], X_train_scaled[val_idx]
-        y_tr, y_val = Y_train_raw[train_idx], Y_train_raw[val_idx]
+        y_tr, y_val = Y_train_res_raw[train_idx], Y_train_res_raw[val_idx]
 
         models = []
         for i in range(5):
             m = train_one_model(X_tr, y_tr, seed=fold * 10 + i)
             models.append(m)
         y_pred_val = predict_ensemble(models, X_val)
-        Y_cv_pred[val_idx] = y_pred_val
+        Y_cv_pred_res[val_idx] = y_pred_val
 
-    # 直接预测当前值，并限制到 [0,1]
-    Y_cv_pred_final = np.clip(Y_cv_pred, 0, 1)
-    Y_true_final = Y_train_raw
+    # 残差加回基期值，并限制到 [0,1]
+    Y_cv_pred_final = np.clip(Base_Y_train_arr + Y_cv_pred_res, 0, 1)
+    Y_true_final = Base_Y_train_arr + Y_train_res_raw
 
     for j, t in enumerate(target_base):
         mae = mean_absolute_error(Y_true_final[:, j], Y_cv_pred_final[:, j])
@@ -669,11 +677,11 @@ print("\nFinal Prediction...")
 if len(X_pred_scaled) > 0:
     final_models = []
     for i in range(5):
-        m = train_one_model(X_train_scaled, Y_train_raw, seed=100 + i)
+        m = train_one_model(X_train_scaled, Y_train_res_raw, seed=100 + i)
         final_models.append(m)
 
-    pred_y = predict_ensemble(final_models, X_pred_scaled)
-    Y_pred_final = np.clip(pred_y, 0, 1)
+    pred_res = predict_ensemble(final_models, X_pred_scaled)
+    Y_pred_final = np.clip(Pred_Base_Y + pred_res, 0, 1)
 
     completed_df = wide.copy()
     pred_map = {meta["名称"]: Y_pred_final[i] for i, meta in enumerate(Meta_pred_list)}
