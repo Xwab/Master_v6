@@ -12,8 +12,9 @@
 模型输入构建方式：
 以“当前年份的 A 组特征 + 10 年前的 A/B 组特征 + 它们的差分”为核心自变量，
 可选加入 KNN 邻居均值特征与空间邻接特征（双路注意力）。
-训练目标为 B 组特征的“残差”（当前值 - 10 年前值），
-最终预测结果再加回基期值，并用于补全 2020 年缺失的 B 组特征。
+训练目标为 B 组特征的“残差”（sacle 列当前值 - sacle 列 10 年前值），
+是否有标签由未缩放列（bungalow 等）判定；最终预测结果再加回基期值，
+用于补全 2020 年缺失的 B 组特征。
 """
 
 import numpy as np
@@ -273,7 +274,7 @@ for y in all_years:
 
 # ===================== 3) 核心处理函数：双路邻居特征 =====================
 # 说明：按年份对构建样本。输入特征由 “自身 + KNN + 邻接(可选)” 组成，
-# 训练目标为 B 组特征残差（当前-过去）。
+# 训练目标为 B 组 sacle 列残差（当前-过去），是否有标签由未缩放列判定。
 def process_period(wide_df, names_subset, year_prev, year_curr, is_training_data=True):
     sub_df = wide_df[wide_df["名称"].isin(names_subset)].copy()
     if sub_df.empty:
@@ -424,8 +425,10 @@ def process_period(wide_df, names_subset, year_prev, year_curr, is_training_data
             for idx_t, t in enumerate(target_base):
                 t_raw = target_base_no_sacle[idx_t]
                 col_name_raw = f"{t_raw}_{year_curr}"
+                # 注意：val_raw 仅用于判断“是否有标签”，不参与残差计算
                 val_raw = sub_df.at[i, col_name_raw] if col_name_raw in sub_df.columns else np.nan
                 col_name = f"{t}_{year_curr}"
+                # 实际回归目标使用 sacle 列（缩放后的比例指标）
                 val_curr = sub_df.at[i, col_name] if col_name in sub_df.columns else np.nan
                 val_prev = base_vals[idx_t]
 
